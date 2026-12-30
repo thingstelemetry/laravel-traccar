@@ -17,7 +17,19 @@ export default defineConfig({
         ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
         [
             'script',
-            { defer: '', 'data-domain': 'traccar.thingstelemetry.com', src: 'https://stats.thingstelemetry.com/js/script.js' }
+            {
+                defer: '',
+                src: 'https://m.thingstelemetry.com/script.js',
+                'data-website-id': '488f41e3-910d-4704-9c2a-78591bd7d455'
+            }
+        ],
+        [
+            'script',
+            {
+                defer: '',
+                src: 'https://m.thingstelemetry.com/recorder.js',
+                'data-website-id': '488f41e3-910d-4704-9c2a-78591bd7d455'
+            }
         ],
     ],
     themeConfig: {
