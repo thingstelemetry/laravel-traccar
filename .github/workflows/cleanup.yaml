@@ -1,0 +1,120 @@
+name: Workflow Run Cleanup
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      keep:
+        description: Number of most recent runs to keep per workflow
+        default: '20'
+      dry_run:
+        description: List runs that would be deleted without deleting them
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+
+concurrency:
+  group: workflow-run-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete old workflow runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          API_URL: ${{ github.api_url }}
+          KEEP: ${{ inputs.keep || '20' }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$KEEP" =~ ^[0-9]+$ ]]; then
+            echo "::error::keep must be a non-negative integer, got: $KEEP"
+            exit 1
+          fi
+
+          runs_file="$(mktemp)"
+          headers_file="$(mktemp)"
+          trap 'rm -f "$runs_file" "$headers_file"' EXIT
+
+          # Fetch every workflow run (newest first).
+          page=1
+          while :; do
+            response="$(curl -fsS \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "$API_URL/repos/$REPO/actions/runs?per_page=100&page=$page")"
+            count="$(jq '.workflow_runs | length' <<<"$response")"
+            jq '.workflow_runs' <<<"$response" >>"$runs_file"
+            if (( count < 100 )); then
+              break
+            fi
+            page=$((page + 1))
+          done
+
+          runs="$(jq -s 'add // []' "$runs_file")"
+
+          # Keep the newest $KEEP runs of each workflow; list the rest.
+          delete_list="$(
+            jq -r --argjson keep "$KEEP" '
+              group_by(.workflow_id)
+              | map(sort_by(.created_at, .id) | reverse | .[$keep:])
+              | add // []
+              | map(select(.status == "completed"))
+              | .[]
+              | [.id, .name, .display_title, .created_at, .head_branch] | @tsv
+            ' <<<"$runs"
+          )"
+
+          if [[ -z "$delete_list" ]]; then
+            echo "Nothing to delete; every workflow has at most $KEEP retained runs."
+            exit 0
+          fi
+
+          deleted=0
+          failed=0
+          while IFS=$'\t' read -r id name title created_at branch; do
+            [[ -n "$id" ]] || continue
+
+            if [[ "$DRY_RUN" == "true" ]]; then
+              echo "Would delete run $id ($name: $title, $created_at, $branch)"
+              continue
+            fi
+
+            echo "Deleting run $id ($name: $title, $created_at, $branch)"
+            status_code="$(curl -sS -o /dev/null -D "$headers_file" -w '%{http_code}' \
+              -X DELETE \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "$API_URL/repos/$REPO/actions/runs/$id")"
+
+            if [[ "$status_code" == "204" ]]; then
+              deleted=$((deleted + 1))
+            elif [[ "$status_code" == "404" ]]; then
+              echo "Run $id no longer exists; skipping."
+              continue
+            else
+              echo "::warning::Failed to delete run $id (HTTP $status_code)"
+              failed=$((failed + 1))
+              continue
+            fi
+
+            remaining="$(awk 'tolower($1)=="x-ratelimit-remaining:" {gsub("\r","",$2); print $2}' "$headers_file" | tail -n 1)"
+            if [[ -n "$remaining" ]] && (( remaining <= 10 )); then
+              echo "::notice::API rate limit nearly exhausted ($remaining remaining); deferring the rest to the next cleanup run."
+              break
+            fi
+          done <<<"$delete_list"
+
+          echo "Deleted $deleted run(s), $failed failure(s)."
+          if (( failed > 0 )); then
+            exit 1
+          fi
